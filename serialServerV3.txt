@@ -1,0 +1,180 @@
+// Serial Server
+// This script monitors GPIO pins 0-4 for a change and, if detected, sends the pin number and new state via serial port
+// It also monitors the serial port for arriving messages that can toggle the state of pins 5-9
+// Message format is a 2 character string: "<pin number> <"1/0" state>" e.g. "31" reflects that pin 3 has been toggled HIGH
+// Author Charles Lewis
+// Version 0.1
+
+#include <stdio.h>
+#include <wiringPi.h>
+#include <wiringSerial.h>
+#include <iostream>
+#include <unistd.h> 
+#include <vector>
+#include <iomanip>
+#include <atomic>
+
+// Open the serial port (ttyS0 for GPIO pins, ttyAMA0 for default serial)
+int serialPort = serialOpen("/dev/ttyS0", 9600);
+
+// Define the pin numbers used in vectors. Note that this script uses the WiringPi pin numbering
+const std::vector<int> gpioPinsIN  = {21, 22, 23, 24, 25}; // These pins are the inputs to the GPIO from the hardware - inputs to model
+const std::vector<int> gpioPinsOUT = {0, 1, 2, 3, 4}; // These pins are the outputs from the GPIO - input to the hardware
+
+// Vector to store the previous state of each GPIO pin
+std::vector<int> previousInStates(gpioPinsIN.size(), LOW);
+
+// Define the int pinNumber and int pinState (both 0 to start)
+int pinNumber = 0;
+int pinState = 0;
+
+// define atomic flag to assess whether interrupt in progress
+std::atomic<bool> interruptInProgress(false);
+
+// Function to be called when a GPIO pin state changes
+// This will then send that change to Rhapsody via serial
+void handleInterrupt() {
+	if (interruptInProgress.load()) {
+		return;
+	}
+	
+	interruptInProgress.store(true);
+	    for (size_t i = 0; i < gpioPinsIN.size(); ++i) {
+		// Read the current state of the GPIO pin
+		int currentState = digitalRead(gpioPinsIN[i]);
+
+		// Check for a change in state
+		if (currentState != previousInStates[i]) {
+			 
+		    // Convert the pin number to a string
+		     std::string pinNo = std::to_string(gpioPinsIN[i]);
+		    
+		    // Convert the new state to a "0" or "1" string
+		    std::string state;
+		    if (currentState == HIGH) {
+					state = "1";
+				}else{
+					state = "0";
+				}
+		
+			// Concatenate the strings
+			std::string messageToSend = pinNo + state;
+		    
+		    // Send the string
+			serialPrintf(serialPort, "%s\n", messageToSend.c_str());
+			std::cout << "String sent: " << messageToSend.c_str() << std::endl;
+				
+		    // Update the previous state
+		    messageToSend.clear();
+		    //std::cout << "Message Cleared: " << messageToSend.c_str() << std::endl;
+		    previousInStates[i] = currentState;
+		    //void serialFlush(int serialPort);
+	    
+	interruptInProgress.store(false);
+	
+        }
+    }
+}
+int main() {
+	
+	// Initialize WiringPi library
+    if (wiringPiSetup() == -1) {
+        std::cerr << "Failed to initialize WiringPi." << std::endl;
+        return 1;
+    }
+
+	if (serialPort == -1) {
+		std::cerr << "Failed to open the serial port." << std::endl;
+		return 1;
+	}
+
+	std::cout << "Serial port opened successfully." << std::endl;
+    
+    // Set the designated GPIO Input pins as inputs
+    for (int pin : gpioPinsIN) {
+        pinMode(pin, INPUT);
+	digitalWrite(pin, LOW);
+    }
+    
+    // Set the designated GPIO Output pins as outputs and set them LOW
+    for (int pin : gpioPinsOUT) {
+        pinMode(pin, OUTPUT);
+        digitalWrite(pin, LOW);
+    }
+
+    // Set up the interrupt handler for ONLY INPUT GPIO pins
+    for (int pin : gpioPinsIN) {
+        if (wiringPiISR(pin, INT_EDGE_BOTH, &handleInterrupt) < 0) {
+            std::cerr << "Error setting up interrupt for GPIO Pin " << pin << std::endl;
+            return 1;
+        }
+    }
+
+    // Flush the serial port buffer
+    serialFlush(serialPort);
+    
+    std::cout << "Entering listening loop" << std::endl;
+	
+	while (true){
+		
+		// Check for data at the serial port
+		if (serialDataAvail(serialPort) > 0) {
+			
+			const int bufferSize = 256;
+			char buffer[bufferSize];
+			int bytesRead = 0;
+			char receivedChar;
+
+			while (bytesRead < bufferSize - 1) {
+				if (serialDataAvail(serialPort) > 0) {
+					receivedChar = serialGetchar(serialPort);
+					
+					if (receivedChar == '\n') {
+						// Newline encountered, end of string
+						break;
+					}
+
+					buffer[bytesRead++] = receivedChar;
+				}
+			}
+
+			// Null-terminate the received data
+			buffer[bytesRead] = '\0';
+			
+			// Convert the character array to a std::string
+			std::string receivedString(buffer);
+			
+			if (receivedString == "Exit") {
+				std::cout << "Exit command received. Closing serial port" << std::endl;
+				break;
+			}
+			
+			pinNumber = (receivedString[0] - '0') - 1; //minus one turns this into an index for GpioPinsOUT
+			pinState  = receivedString[1] - '0';
+			
+			std::cout << "Message received: " + receivedString << std::endl;
+			
+			if (pinState == 1) {
+				// Set the GPIO pin high (3.3V)
+				digitalWrite(gpioPinsOUT[pinNumber], HIGH);
+				std::cout << "set pin " + std::to_string(gpioPinsOUT[pinNumber]) + " HIGH" << std::endl;
+			}else if (pinState == 0) {
+				// Set the GPIO pin high (3.3V)
+				digitalWrite(gpioPinsOUT[pinNumber], LOW);
+				std::cout << "set pin " + std::to_string(gpioPinsOUT[pinNumber])  + " LOW" << std::endl;
+			}else{
+				std::cout << "Invalid state command" << std::endl;
+			}
+			
+			// Flush the serial port buffer
+			buffer[0] = '\0';
+			serialFlush(serialPort);
+		}
+		
+		// pause for performance reasons
+		delay(100);
+	}
+	
+	serialClose(serialPort);
+	return 0;
+}
